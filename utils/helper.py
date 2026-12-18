@@ -1,6 +1,8 @@
 import os
 import re
-import socket
+
+import dns.exception
+import dns.resolver
 from dotenv import dotenv_values
 
 
@@ -14,6 +16,20 @@ class Helper:
         self.color_bold = '\033[1m'
         self.config = {}
         self.output_path = None
+
+    def set_output(self, path):
+        """Start a new output file for this run. Later log lines append to it."""
+        try:
+            with open(path, 'w', encoding='utf-8'):
+                pass
+        except OSError as e:
+            print(
+                f'{self.color_red}[-] Critical Error: Could not write to output file {path}: {e}{self.color_reset_colors}'
+            )
+            self.output_path = None
+            return False
+        self.output_path = path
+        return True
 
     def log(self, message: str, color: str = ''):
         """Prints to console and writes to an output file if specified."""
@@ -44,34 +60,61 @@ class Helper:
                 self.color_red,
             )
 
-def resolve_domain(domain, helper):
+
+def _resolve_ipv4(name, timeout):
+    """Resolve one A record, giving up after `timeout` seconds."""
+    resolver = dns.resolver.Resolver()
+    resolver.lifetime = timeout
+    try:
+        answers = resolver.resolve(name, 'A')
+    except dns.exception.DNSException:
+        return None
+    if not answers:
+        return None
+    return answers[0].to_text()
+
+
+def resolve_domain(domain, helper=None, timeout=5):
     """
     Tries to resolve a domain to an IP. If it fails, prepends 'www.' and tries again.
     Returns the IP address and the name that was successfully resolved.
     """
-    try:
-        ip_addr = socket.gethostbyname(domain)
+    ip_addr = _resolve_ipv4(domain, timeout)
+    if ip_addr:
         return ip_addr, domain
-    except socket.gaierror:
-        log_warning(f"Could not resolve {domain}, trying www.{domain}", helper)
-        try:
-            www_domain = f"www.{domain}"
-            ip_addr = socket.gethostbyname(www_domain)
-            return ip_addr, www_domain
-        except socket.gaierror:
-            return None, None
+
+    www_domain = f'www.{domain}'
+    log_warning(f'Could not resolve {domain}, trying {www_domain}', helper)
+    ip_addr = _resolve_ipv4(www_domain, timeout)
+    if ip_addr:
+        return ip_addr, www_domain
+    return None, None
+
 
 def log_info(message, helper):
-    helper.log(message, helper.color_blue)
+    if helper is not None:
+        helper.log(message, helper.color_blue)
 
 
 def log_error(message, helper):
-    helper.log(message, helper.color_red)
+    if helper is not None:
+        helper.log(message, helper.color_red)
 
 
 def log_warning(message, helper):
-    helper.log(message, helper.color_yellow)
+    if helper is not None:
+        helper.log(message, helper.color_yellow)
 
 
 def log_success(message, helper):
-    helper.log(message, helper.color_green)
+    if helper is not None:
+        helper.log(message, helper.color_green)
+
+
+def log_notes(notes, helper):
+    """Print a short interpretation after the raw scan results."""
+    if not notes or helper is None:
+        return
+    log_warning('What this means:', helper)
+    for note in notes:
+        log_warning(f'  - {note}', helper)

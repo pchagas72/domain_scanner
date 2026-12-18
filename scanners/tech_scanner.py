@@ -4,7 +4,6 @@ from utils.helper import log_info, log_error, log_success, log_warning, resolve_
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# --- (TECH_SIGNATURES dictionary is the same) ---
 TECH_SIGNATURES = {
     # --- Server & CDN ---
     'nginx': {'server_header': 'nginx'},
@@ -41,20 +40,14 @@ TECH_SIGNATURES = {
 
 def analyze_technologies(domain, helper):
     """Analyzes the technology stack of a given domain with more specific checks."""
-    # If helper is None, we are in worker mode and should not print
-    is_worker = helper is None
-    
-    if not is_worker:
+    if helper is not None:
         log_info(f'\n--- Analyzing Web Technologies for {domain} ---', helper)
-    
-    # We pass a dummy helper if in worker mode to avoid errors in resolve_domain
-    temp_helper = helper if helper else type('DummyHelper', (), {'log': lambda *args: None})()
-    
-    _, resolved_name = resolve_domain(domain, temp_helper)
+
+    _, resolved_name = resolve_domain(domain, helper)
     if not resolved_name:
-        if not is_worker:
-            log_error(f'Could not resolve {domain} to connect for tech scan.', helper)
-        return {'found': set()}
+        message = f'Could not resolve {domain} to connect for tech scan.'
+        log_error(message, helper)
+        return {'found': [], 'error': message}
 
     url = f'https://{resolved_name}'
     found_techs = set()
@@ -67,7 +60,6 @@ def analyze_technologies(domain, helper):
         html_content = response.text
         response_headers = response.headers
 
-        # ... (All the detection logic remains exactly the same) ...
         # Check Server Headers (Server, X-Powered-By, etc.)
         for tech, sigs in TECH_SIGNATURES.items():
             if 'server_header' in sigs and 'Server' in response_headers:
@@ -85,7 +77,7 @@ def analyze_technologies(domain, helper):
                 found_techs.add(tech)
 
         # Parses html
-        soup = BeautifulSoup(html_content, 'lxml')
+        soup = BeautifulSoup(html_content, 'html.parser')
         
         # Check for meta generator tags
         generator_tag = soup.find('meta', attrs={'name': 'generator'})
@@ -104,17 +96,18 @@ def analyze_technologies(domain, helper):
                     found_techs.add(tech)
 
 
-        if not is_worker:
-            if found_techs:
+        found = sorted(found_techs)
+        if helper is not None:
+            if found:
                 log_success(f'[+] Technologies found for {domain}:', helper)
-                for tech in sorted(list(found_techs)):
+                for tech in found:
                     log_info(f'  - {tech}', helper)
             else:
                 log_warning(f'[-] No specific technologies identified for {domain}.', helper)
-        
-        return {'found': found_techs}
 
-    except requests.RequestException:
-        if not is_worker:
-            log_error(f'Could not connect to {url}', helper)
-        return {'found': set()}
+        return {'found': found}
+
+    except requests.RequestException as exc:
+        message = f'Could not connect to {url}: {exc}'
+        log_error(message, helper)
+        return {'found': [], 'error': message}

@@ -1,7 +1,7 @@
 import argparse
-import os
-import threading
 import json
+import sys
+import threading
 from queue import Queue
 
 from utils.helper import Helper
@@ -15,24 +15,47 @@ from scanners.port_scanner import scan_ports
 from scanners.dns_scanner import get_dns_records
 
 
+def _json_ready(value):
+    if isinstance(value, set):
+        return sorted(value)
+    return str(value)
+
+
 def subdomain_scan_worker(q, results, lock):
-    """
-        Worker function to process subdomains and store results.
-    """
-    while not q.empty():
+    """Process one discovered subdomain, then wait for the next."""
+    while True:
         subdomain = q.get()
-        tech_results = analyze_technologies(subdomain, None)
-        port_results = scan_ports(subdomain, None)
-        with lock:
-            results[subdomain] = {'tech': tech_results, 'ports': port_results}
-        q.task_done()
+        try:
+            if subdomain is None:
+                return
+            tech_results = analyze_technologies(subdomain, None)
+            port_results = scan_ports(subdomain, None)
+            with lock:
+                results[subdomain] = {'tech': tech_results, 'ports': port_results}
+        finally:
+            q.task_done()
+
+
+def _remember(master_results, failed, name, result):
+    master_results['scans'][name] = result
+    if isinstance(result, dict) and result.get('error'):
+        failed.append(name)
+
+
+def _thread_count(value, default):
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        count = default
+    return count if count > 0 else default
+
 
 def main():
-    """
-        Parses arguments and runs the selected scans.
-    """
-
-    parser = argparse.ArgumentParser(description='All-in-one domain analysis tool.')
+    """Parses arguments and runs the selected scans."""
+    parser = argparse.ArgumentParser(
+        description='All-in-one domain analysis tool.',
+        epilog='Exits with status 1 if a requested scan cannot complete.',
+    )
 
     parser.add_argument('domain', help='The target domain to analyze.')
     parser.add_argument('--whois', action='store_true', help='Perform WHOIS and IP lookup.')
@@ -51,13 +74,14 @@ def main():
     parser.add_argument('--config', help='Path to a .env configuration file.')
     parser.add_argument('--output', help='Path to save the text output to a file.')
     parser.add_argument('--json', nargs='?', const='{domain}_output.json', default=None, help='Export results to a JSON file. Optionally specify a filename.')
-    
+
     args = parser.parse_args()
     helper = Helper()
     master_results = {'domain': args.domain, 'scans': {}}
+    failed = []
 
-    if args.output:
-        helper.output_path = args.output
+    if args.output and not helper.set_output(args.output):
+        failed.append('output')
 
     if args.config:
         helper.read_config_env(args.config)
@@ -65,77 +89,107 @@ def main():
     ipinfo_key = args.ipinfo_key or helper.config.get('IPINFO_API_KEY')
     hunter_key = args.hunter_key or helper.config.get('HUNTER_API_KEY')
     wordlist = args.wordlist or helper.config.get('WORDLIST_PATH') or 'config/subdomains.txt'
-    # Check config.env, also make more use of that file
-    threads = args.threads or int(helper.config.get('THREADS', 50))
+    if args.threads is not None:
+        threads = _thread_count(args.threads, 50)
+    else:
+        threads = _thread_count(helper.config.get('THREADS', 50), 50)
 
-    run_all = not any([args.whois, args.ssl, args.subdomains,
-                       args.hunter, args.tech, args.ports, args.dns])
+    selected = any([
+        args.whois, args.ssl, args.subdomains, args.hunter,
+        args.tech, args.ports, args.dns, args.scan_subdomains,
+    ])
+    run_all = not selected
+    if args.scan_subdomains:
+        args.subdomains = True
 
     helper.log(f'\nStarting analysis for: {args.domain}', helper.color_yellow + helper.color_bold)
-    
+
     if args.tech or run_all:
-        master_results['scans']['tech'] = analyze_technologies(args.domain, helper)
+        _remember(master_results, failed, 'tech', analyze_technologies(args.domain, helper))
 
     if args.ports or run_all:
-        master_results['scans']['ports'] = scan_ports(args.domain, helper)
+        _remember(master_results, failed, 'ports', scan_ports(args.domain, helper))
 
     if args.whois or run_all:
-        master_results['scans']['whois_ipinfo'] = get_whois_and_ip_info(args.domain, ipinfo_key, helper)
+        _remember(master_results, failed, 'whois_ipinfo', get_whois_and_ip_info(args.domain, ipinfo_key, helper))
 
     if args.dns or run_all:
-        master_results['scans']['dns'] = get_dns_records(args.domain, helper)
+        _remember(master_results, failed, 'dns', get_dns_records(args.domain, helper))
 
     if args.ssl or run_all:
-        master_results['scans']['ssl'] = get_ssl_certificate_info(args.domain, helper=helper)
+        _remember(master_results, failed, 'ssl', get_ssl_certificate_info(args.domain, helper=helper))
 
     if args.hunter or run_all:
-        master_results['scans']['hunter'] = find_emails_with_hunter(args.domain, hunter_key, helper)
+        _remember(master_results, failed, 'hunter', find_emails_with_hunter(args.domain, hunter_key, helper))
 
     discovered_subdomains = []
     if args.subdomains or run_all:
-        discovered_subdomains = run_subdomain_scan(args.domain, wordlist, threads, helper)
-        master_results['scans']['discovered_subdomains'] = discovered_subdomains
+        sub_result = run_subdomain_scan(args.domain, wordlist, threads, helper)
+        _remember(master_results, failed, 'discovered_subdomains', sub_result)
+        discovered_subdomains = sub_result.get('found', []) if isinstance(sub_result, dict) else []
 
     if args.scan_subdomains and discovered_subdomains:
-        helper.log(f'\n--- Starting Port and Tech Scan for {len(discovered_subdomains)} Discovered Subdomains ---', helper.color_yellow + helper.color_bold)
+        helper.log(
+            f'\n--- Starting Port and Tech Scan for {len(discovered_subdomains)} Discovered Subdomains ---',
+            helper.color_yellow + helper.color_bold,
+        )
         q = Queue()
         for subdomain in discovered_subdomains:
             if subdomain.lower() != args.domain.lower():
                 q.put(subdomain)
 
         scan_results = {}
-        lock = threading.Lock()
-        threads_list = []
-        for _ in range(args.sub_threads):
-            worker = threading.Thread(target=subdomain_scan_worker, args=(q, scan_results, lock))
-            worker.daemon = True
-            worker.start()
-            threads_list.append(worker)
-        q.join()
-        
-        master_results['scans']['subdomain_details'] = scan_results
+        if not q.empty():
+            lock = threading.Lock()
+            worker_count = _thread_count(args.sub_threads, 20)
+            threads_list = []
+            for _ in range(worker_count):
+                worker = threading.Thread(target=subdomain_scan_worker, args=(q, scan_results, lock))
+                worker.daemon = True
+                worker.start()
+                threads_list.append(worker)
+            for _ in threads_list:
+                q.put(None)
+            q.join()
 
+        master_results['scans']['subdomain_details'] = scan_results
         for subdomain, results in sorted(scan_results.items()):
-             helper.log(f'\n--- Results for {subdomain} ---', helper.color_yellow)
-             tech = results.get('tech', {})
-             if tech.get('found'):
-                 helper.log('[+] Technologies found:', helper.color_green)
-                 for t in sorted(tech['found']): helper.log(f'  - {t}', helper.color_blue)
-             ports = results.get('ports', {})
-             if ports.get('open'):
-                 helper.log('[+] Open ports found:', helper.color_green)
-                 for p in sorted(ports['open']): helper.log(f'  - {p}', helper.color_blue)
+            helper.log(f'\n--- Results for {subdomain} ---', helper.color_yellow)
+            tech = results.get('tech', {})
+            if tech.get('error'):
+                helper.log(f"[-] {tech['error']}", helper.color_red)
+            if tech.get('found'):
+                helper.log('[+] Technologies found:', helper.color_green)
+                for tech_name in tech['found']:
+                    helper.log(f'  - {tech_name}', helper.color_blue)
+            ports = results.get('ports', {})
+            if ports.get('error'):
+                helper.log(f"[-] {ports['error']}", helper.color_red)
+            if ports.get('open'):
+                helper.log('[+] Open ports found:', helper.color_green)
+                for port in ports['open']:
+                    helper.log(f'  - {port}', helper.color_blue)
+            for note in ports.get('notes', []):
+                helper.log(f'  - {note}', helper.color_yellow)
 
     if args.json:
-        filename = args.json.format(domain=args.domain)
         try:
+            filename = args.json.format(domain=args.domain)
             with open(filename, 'w', encoding='utf-8') as f:
-                json.dump(master_results, f, indent=4, default=str)
+                json.dump(master_results, f, indent=4, default=_json_ready)
             helper.log(f'\n[+] Results exported to JSON: {filename}', helper.color_green)
-        except Exception as e:
+        except (OSError, ValueError) as e:
+            failed.append('json')
             helper.log(f'\n[-] Error exporting to JSON: {e}', helper.color_red)
 
-    helper.log(f'\nAnalysis complete.', helper.color_yellow + helper.color_bold)
+    if failed:
+        helper.log(
+            f"\nFinished with errors in: {', '.join(failed)}.",
+            helper.color_red,
+        )
+    helper.log('\nAnalysis complete.', helper.color_yellow + helper.color_bold)
+    return 1 if failed else 0
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
